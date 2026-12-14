@@ -1,282 +1,216 @@
 import streamlit as st
-from docx.shared import Pt, Inches, RGBColor
-from docx.enum.text import WD_ALIGN_PARAGRAPH
-import requests
-import time
-import io
-import re
+import requests, time, io, re
 from google import genai
 from docx import Document
+from docx.shared import Pt, Inches, RGBColor
+from docx.enum.text import WD_ALIGN_PARAGRAPH
 
 st.set_page_config(page_title="ResearchBot Pro", layout="wide", page_icon="🎓")
 st.title("🎓 ResearchBot Pro Edition")
-st.caption("Generate peer-reviewed academic papers with REAL, recent citations.")
+st.caption("Peer-reviewed academic papers with REAL, recent, verifiable citations.")
 
 st.sidebar.header("⚙️ Settings")
-api_key = st.sidebar.text_input("Enter your Google AI API Key", type="password")
-st.sidebar.info("Get your free key at: aistudio.google.com/app/apikey")
+api_key = st.sidebar.text_input("Google AI API Key", type="password")
+st.sidebar.info("Free key: aistudio.google.com/app/apikey")
 
-def get_real_references(topic, min_year=2020, count=15):
-    url = "https://api.crossref.org/works"
-    params = {
-        "query.bibliographic": topic,
-        "rows": count,
-        "filter": f"from-pub-date:{min_year}-01-01,type:journal-article",
-        "sort": "relevance", "order": "desc"
-    }
-    headers = {"User-Agent": "ResearchBot/1.0 (mailto:you@example.com)"}
+# ---------- 1. REAL REFERENCES (with relevance filter) ----------
+STOP = {"the","of","a","an","and","or","to","in","on","for","with","impact","effect",
+"study","analysis","research","paper","journal","new","what","makes","how","why","its",
+"workplace","productivity","management","business","organization","employee","employees",
+"digital","technology","system","systems","data","information","behavior","behaviour",
+"intention","adoption","consumption","focus","daily","good","effects","role","model"}
+
+def get_real_references(topic, min_year=2020, count=40):
+    params = {"query.bibliographic": topic, "rows": count,
+              "filter": f"from-pub-date:{min_year}-01-01,type:journal-article",
+              "sort":"relevance","order":"desc"}
     try:
-        r = requests.get(url, params=params, headers=headers, timeout=30)
-        r.raise_for_status()
-        items = r.json()["message"]["items"]
-        refs = []
-        for it in items:
-            authors = it.get("author", [])
-            parts = []
-            for a in authors:
-                fam = a.get("family", ""); giv = a.get("given", "")
-                ini = "".join(p[0]+"." for p in giv.split() if p)
-                if fam and ini: parts.append(f"{fam}, {ini}")
-                elif fam: parts.append(fam)
-            if len(parts) > 1: author_str = ", ".join(parts[:-1]) + ", & " + parts[-1]
-            elif parts: author_str = parts[0]
-            else: continue
-            year = ""
-            dp = it.get("issued", {}).get("date-parts", [])
-            if dp and dp[0]: year = str(dp[0][0])
-            title = (it.get("title") or [""])[0]
-            journal = (it.get("container-title") or [""])[0]
-            ref = f"{author_str} ({year}). {title}. {journal}"
-            if it.get("volume"): ref += f", {it['volume']}"
-            if it.get("issue"): ref += f"({it['issue']})"
-            if it.get("page"): ref += f", {it['page']}"
-            if it.get("DOI"): ref += f". https://doi.org/{it['DOI']}"
-            refs.append(ref)
-        citation_bank = "\n".join(f"- {r}" for r in refs)
-        return refs, citation_bank
+        r = requests.get("https://api.crossref.org/works", params=params,
+                         headers={"User-Agent":"ResearchBot/1.0 (mailto:you@example.com)"}, timeout=30)
+        r.raise_for_status(); items = r.json()["message"]["items"]
     except Exception:
         return [], "Error fetching references."
+    kw = [w for w in re.findall(r"[a-zA-Z]{4,}", topic.lower()) if w not in STOP]
+    cards = []
+    for it in items:
+        title = (it.get("title") or [""])[0]
+        blob = (title + " " + it.get("abstract","")).lower()
+        hits = sum(1 for k in kw if k in blob)
+        if hits < 1:           # must contain at least ONE real topic word
+            continue
+        authors = it.get("author", []); parts=[]; fams=[]
+        for a in authors:
+            fam=a.get("family",""); giv=a.get("given","")
+            ini="".join(p[0]+"." for p in giv.split() if p)
+            if fam: fams.append(fam)
+            parts.append(f"{fam}, {ini}" if (fam and ini) else fam)
+        if not fams: continue
+        astr = ", ".join(parts[:-1])+", & "+parts[-1] if len(parts)>1 else (parts[0] if parts else "")
+        if not astr: continue
+        dp=it.get("issued",{}).get("date-parts",[]); year=str(dp[0][0]) if dp and dp[0] else ""
+        cards.append({"sk":(fams[0].lower(),year),"author":astr,"year":year,"title":title,
+            "journal":(it.get("container-title") or [""])[0],"vol":it.get("volume",""),
+            "issue":it.get("issue",""),"page":it.get("page",""),"doi":it.get("DOI","")})
+    cards.sort(key=lambda c:c["sk"]); cards=cards[:15]
+    if not cards: cards=[]  # fallback handled below
+    def fmt(c):
+        s=f"{c['author']} ({c['year']}). {c['title']}. {c['journal']}"
+        if c["vol"]: s+=f", {c['vol']}"
+        if c["issue"]: s+=f"({c['issue']})"
+        if c["page"]: s+=f", {c['page']}"
+        if c["doi"]: s+=f". https://doi.org/{c['doi']}"
+        return s
+    bank = "\n".join(f"- {fmt(c)}" for c in cards) if cards else "No references found."
+    return cards, bank
 
-def add_markdown_table_to_doc(doc, table_lines):
-    data = []
-    for line in table_lines:
-        if re.match(r'^\s*\|[\s\-:]+\|', line): continue
-        cells = [c.strip() for c in line.strip('|').split('|')]
+# ---------- 2. WORD HELPERS ----------
+def clean(s):  # remove #, **, <b>, <i>
+    s=re.sub(r'^#+\s*','',s.strip()); s=re.sub(r'<[^>]+>','',s); return s.replace('**','').strip()
+
+def add_inline(p, text, size=12):
+    for part in re.split(r'(\*\*.+?\*\*|<b>.+?</b>|\*[^*]+?\*|<i>.+?</i>)', text):
+        if not part: continue
+        if part.startswith('**') and part.endswith('**'): r=p.add_run(part[2:-2]); r.bold=True
+        elif part.startswith('<b>') and part.endswith('</b>'): r=p.add_run(part[3:-4]); r.bold=True
+        elif part.startswith('*') and part.endswith('*'): r=p.add_run(part[1:-1]); r.italic=True
+        elif part.startswith('<i>') and part.endswith('</i>'): r=p.add_run(part[3:-4]); r.italic=True
+        else: r=p.add_run(part)
+        r.font.name='Times New Roman'; r.font.size=Pt(size)
+
+def add_title(doc,t):
+    p=doc.add_paragraph(); p.alignment=WD_ALIGN_PARAGRAPH.CENTER; p.paragraph_format.space_after=Pt(12)
+    r=p.add_run(t); r.bold=True; r.font.size=Pt(16); r.font.name='Times New Roman'
+
+def add_meta(doc,t):
+    p=doc.add_paragraph(); p.alignment=WD_ALIGN_PARAGRAPH.CENTER; p.paragraph_format.space_after=Pt(20)
+    r=p.add_run(t); r.font.size=Pt(10); r.font.name='Times New Roman'; r.italic=True
+
+def add_heading_styled(doc,t,level):
+    h=doc.add_heading(t,level=level)
+    for r in h.runs:
+        r.font.name='Times New Roman'; r.font.color.rgb=RGBColor(0,0,0)
+        r.font.size=Pt(14 if level==1 else 12)
+
+def add_body(doc,t):
+    p=doc.add_paragraph(); p.alignment=WD_ALIGN_PARAGRAPH.JUSTIFY
+    p.paragraph_format.space_after=Pt(6); p.paragraph_format.line_spacing=1.15
+    add_inline(p,t)
+
+def add_caption(doc,t,italic=False):
+    p=doc.add_paragraph(); p.alignment=WD_ALIGN_PARAGRAPH.CENTER
+    p.paragraph_format.space_before=Pt(10); p.paragraph_format.space_after=Pt(4)
+    r=p.add_run(t); r.bold=not italic; r.italic=italic; r.font.size=Pt(11); r.font.name='Times New Roman'
+
+def add_table(doc,lines):
+    data=[]
+    for ln in lines:
+        if re.match(r'^\s*\|[\s\-:]+\|',ln): continue
+        cells=[re.sub(r'<[^>]+>','',c).replace('**','').strip() for c in ln.strip('|').split('|')]
         if cells: data.append(cells)
     if not data: return
-    rows, cols = len(data), len(data[0])
-    table = doc.add_table(rows=rows, cols=cols)
-    table.style = 'Table Grid'
-    for i, row_data in enumerate(data):
-        for j, cell_text in enumerate(row_data):
-            if j < cols:
-                table.cell(i, j).text = cell_text
-                if i == 0:
-                    for p in table.cell(i, j).paragraphs:
-                        for run in p.runs: run.bold = True
+    t=doc.add_table(rows=len(data),cols=len(data[0])); t.style='Table Grid'
+    for i,row in enumerate(data):
+        for j,txt in enumerate(row):
+            if j<len(data[0]):
+                c=t.cell(i,j); c.text=txt
+                for pp in c.paragraphs:
+                    pp.alignment=WD_ALIGN_PARAGRAPH.CENTER
+                    for r in pp.runs:
+                        r.font.name='Times New Roman'; r.font.size=Pt(10)
+                        if i==0: r.bold=True
 
-def write_section_to_doc(doc, text):
-    lines = text.split('\n')
-    buf = []
-    for line in lines:
-        # 1. Check for Table
-        if line.strip().startswith('|') and line.strip().endswith('|'):
-            buf.append(line)
-        else:
-            # If we were building a table, finish it
-            if buf: 
-                add_markdown_table_to_doc(doc, buf)
-                buf = []
-            
-            # 2. Check for Headings (The Fix!)
-            if line.startswith('# '):
-                doc.add_heading(line.replace('# ', ''), level=1)
-            elif line.startswith('## '):
-                doc.add_heading(line.replace('## ', ''), level=2)
-            elif line.startswith('### '):
-                doc.add_heading(line.replace('### ', ''), level=3)
-            else:
-                # Normal text
-                if line.strip():
-                    doc.add_paragraph(line)
-    
-    # Catch any table at the very end
-    if buf: 
-        add_markdown_table_to_doc(doc, buf)
+def write_section(doc,text):
+    buf=[]; first=True; in_refs=False
+    for raw in text.split('\n'):
+        s=raw.strip()
+        if s.startswith('|') and s.endswith('|'): buf.append(raw); continue
+        if buf: add_table(doc,buf); buf=[]
+        if not s: continue
+        if s.startswith('#'):
+            c=clean(s)
+            if re.match(r'(?i)^table\s+\d',c): add_caption(doc,c); continue
+            if first and s.startswith('# ') and not s.startswith('## '): first=False; continue
+            first=False
+            lvl=3 if s.startswith('###') else 2
+            add_heading_styled(doc,c,lvl)
+            in_refs = 'reference' in c.lower()
+            continue
+        if re.match(r'^\*?\*?Table\s+\d',s): add_caption(doc,clean(s)); continue
+        if s.startswith('*') and s.endswith('*') and not s.startswith('**'):
+            add_caption(doc,s.strip('*'),italic=True); continue
+        if in_refs and (s.startswith('-') or s.startswith('*')) and re.search(r'\(\d{4}',s):
+            continue
+        first=False; add_body(doc,s)
+    if buf: add_table(doc,buf)
 
-def generate_section(client, prompt):
+def build_references(doc,cards):
+    doc.add_heading("REFERENCES",level=1)
+    for c in cards:
+        p=doc.add_paragraph()
+        p.paragraph_format.left_indent=Inches(0.5); p.paragraph_format.first_line_indent=Inches(-0.5)
+        p.paragraph_format.space_after=Pt(6)
+        r1=p.add_run(f"{c['author']} ({c['year']}). {c['title']}. ")
+        j=f"{c['journal']}"+(f", {c['vol']}" if c['vol'] else "")
+        r2=p.add_run(j); r2.italic=True
+        tail=""
+        if c['issue']: tail+=f"({c['issue']})"
+        if c['page']: tail+=f", {c['page']}"
+        if c['doi']: tail+=f". https://doi.org/{c['doi']}"
+        r3=p.add_run(tail)
+        for r in (r1,r2,r3): r.font.name='Times New Roman'; r.font.size=Pt(11)
+
+def gen(client,prompt):
     for _ in range(3):
-        try:
-            return client.models.generate_content(model='gemini-3.5-flash-lite', contents=prompt).text
+        try: return client.models.generate_content(model='gemini-3.5-flash-lite',contents=prompt).text
         except Exception as e:
-            if "503" in str(e) or "UNAVAILABLE" in str(e): time.sleep(10)
+            if '503' in str(e) or 'UNAVAILABLE' in str(e): time.sleep(10)
             else: return f"Error: {e}"
     return "Failed after retries."
 
-with st.form("research_form"):
+# ---------- 3. FORM ----------
+with st.form("f"):
     st.subheader("1. Define Your Research")
-    c1, c2 = st.columns(2)
+    c1,c2=st.columns(2)
     with c1:
-        topic = st.text_input("Research Topic", "The impact of daily coffee consumption on workplace productivity")
-        journal = st.text_input("Target Journal Style", "Istanbul Management Journal")
+        topic=st.text_input("Research Topic","The impact of daily coffee consumption on workplace productivity")
+        target_journal=st.text_input("Target Journal Style","Istanbul Management Journal")
     with c2:
-        word_count = st.text_input("Target Word Count", "6000")
-        rtype = st.selectbox("Research Type", ["Secondary (Existing Data)", "Primary (New Survey)"])
-    submitted = st.form_submit_button("🚀 Generate Academic Paper", type="primary")
+        word_count=st.text_input("Target Word Count","6000")
+        rtype=st.selectbox("Research Type",["Secondary (Existing Data)","Primary (New Survey)"])
+    go=st.form_submit_button("🚀 Generate Academic Paper",type="primary")
 
-if submitted:
-    if not api_key:
-        st.error("⚠️ Enter your API key in the sidebar first.")
-    else:
-        st.success("Starting engine...")
-        bar = st.progress(0); status = st.empty()
-        status.text("🔍 Fetching real citations from CrossRef...")
-        real_refs, citation_bank = get_real_references(topic)
-        bar.progress(10)
-        client = genai.Client(api_key=api_key)
-        prompts = {
-            "1. ABSTRACT & INTRODUCTION": f"Senior professor. Topic: {topic}. Journal: {journal}. ONLY cite these REAL papers:\n{citation_bank}\nWrite Structured Abstract (Purpose, Design, Findings, Originality) + Introduction (800 words, RQs, theory, contributions).",
-            "2. LITERATURE REVIEW": f"Senior professor. Topic: {topic}. Journal: {journal}. ONLY cite these REAL papers:\n{citation_bank}\nWrite Literature Review (1500 words) with subheadings 2.1, 2.2, 2.3.",
-            "3. METHODOLOGY": f"Senior professor. Topic: {topic}. Journal: {journal}. ONLY cite these REAL papers:\n{citation_bank}\nWrite Methodology (1000 words) with subheadings 3.1-3.4 (design, sampling, measures, CMB).",
-            "4. DATA ANALYSIS & RESULTS": f"Senior professor. Topic: {topic}. Journal: {journal}. ONLY cite these REAL papers:\n{citation_bank}\nWrite Results (1000 words) with subheadings 4.1-4.3. Include Markdown tables (use | pipes) for reliability, validity, path coefficients.",
-            "5. DISCUSSION & CONCLUSION": f"Senior professor. Topic: {topic}. Journal: {journal}. ONLY cite these REAL papers:\n{citation_bank}\nWrite Discussion (1000 words) with subheadings 5.1-5.5 (findings, implications, limitations, conclusion)."
-        }
-        sections = {}
-        for i, (h, p) in enumerate(prompts.items()):
-            status.text(f"✍️ Writing {h}...")
-            sections[h] = generate_section(client, p)
-            bar.progress(10 + (i+1)*16)
-        status.text("📄 Compiling Word document...")
-              # --- PROFESSIONAL ACADEMIC FORMATTING ---
-        doc = Document()
-        
-        # 1. Set Academic Margins (1 inch all around)
-        for section in doc.sections:
-            section.top_margin = Inches(1)
-            section.bottom_margin = Inches(1)
-            section.left_margin = Inches(1.25)
-            section.right_margin = Inches(1.25)
-
-        # 2. Helper Functions for Styling
-        def add_title(doc, text):
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.space_after = Pt(12)
-            run = p.add_run(text)
-            run.bold = True
-            run.font.size = Pt(16)
-            run.font.name = 'Times New Roman'
-
-        def add_meta(doc, text):
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.space_after = Pt(24)
-            run = p.add_run(text)
-            run.font.size = Pt(10)
-            run.font.name = 'Times New Roman'
-            run.italic = True
-
-        def add_heading_styled(doc, text, level):
-            h = doc.add_heading(text, level=level)
-            for run in h.runs:
-                run.font.name = 'Times New Roman'
-                run.font.color.rgb = RGBColor(0, 0, 0) # Force black text
-                if level == 1: run.font.size = Pt(14)
-                elif level == 2: run.font.size = Pt(12)
-                elif level == 3: run.font.size = Pt(12)
-
-        def add_body_text(doc, text):
-            p = doc.add_paragraph(text)
-            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY # Justified like a real paper
-            p.paragraph_format.space_after = Pt(6)
-            p.paragraph_format.line_spacing = 1.15
-            for run in p.runs:
-                run.font.size = Pt(12)
-                run.font.name = 'Times New Roman'
-
-        def add_table_caption(doc, text):
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            p.paragraph_format.space_before = Pt(12)
-            p.paragraph_format.space_after = Pt(6)
-            run = p.add_run(text)
-            run.bold = True
-            run.font.size = Pt(11)
-            run.font.name = 'Times New Roman'
-
-        def add_markdown_table_to_doc(doc, table_lines):
-            data = []
-            for line in table_lines:
-                if re.match(r'^\s*\|[\s\-:]+\|', line): continue 
-                cells = [c.strip() for c in line.strip('|').split('|')]
-                if cells: data.append(cells)
-            if not data: return
-            rows, cols = len(data), len(data[0])
-            table = doc.add_table(rows=rows, cols=cols)
-            table.style = 'Table Grid'
-            for i, row_data in enumerate(data):
-                for j, cell_text in enumerate(row_data):
-                    if j < cols:
-                        table.cell(i, j).text = cell_text
-                        for p in table.cell(i, j).paragraphs:
-                            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-                            for run in p.runs:
-                                run.font.size = Pt(10)
-                                run.font.name = 'Times New Roman'
-                                if i == 0: run.bold = True
-
-        def write_section_to_doc(doc, text):
-            lines = text.split('\n'); buf = []
-            for line in lines:
-                if line.strip().startswith('|') and line.strip().endswith('|'):
-                    buf.append(line)
-                else:
-                    if buf: 
-                        add_table_caption(doc, "Table: Data Analysis") # Add caption
-                        add_markdown_table_to_doc(doc, buf)
-                        buf = []
-                    if line.strip():
-                        # Check for bolding in markdown like **text**
-                        if line.startswith('**') and line.endswith('**'):
-                            p = doc.add_paragraph()
-                            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                            run = p.add_run(line.replace('**', ''))
-                            run.bold = True
-                            run.font.size = Pt(12)
-                            run.font.name = 'Times New Roman'
-                        else:
-                            add_body_text(doc, line)
-            if buf: 
-                add_table_caption(doc, "Table: Data Analysis")
-                add_markdown_table_to_doc(doc, buf)
-
-        # 3. Build the Document
-        add_title(doc, f"Research Paper: {topic}")
-        add_meta(doc, f"Target Journal: {journal} | Target Length: {word_count} words")
-
-        for heading, text in sections.items():
-            add_heading_styled(doc, heading, level=1)
-            write_section_to_doc(doc, text)
-
-        doc.add_heading("REFERENCES", level=1)
-        for r in real_refs:
-            p = doc.add_paragraph(r)
-            p.paragraph_format.space_after = Pt(6)
-            for run in p.runs:
-                run.font.size = Pt(11)
-                run.font.name = 'Times New Roman'
-
-        # Save to memory
-        buf = io.BytesIO()
-        doc.save(buf)
-        buf.seek(0)
-        
-        bar.progress(100)
-        status.text("✅ Paper Generated Successfully!")
-        
-        st.download_button(
-            label="⬇️ Download Word Document",
-            data=buf,
-            file_name=f"{topic[:20].replace(' ', '_')}_ResearchBot.docx",
-            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        )
+if go:
+    if not api_key: st.error("⚠️ Paste your API key in the sidebar first."); st.stop()
+    bar=st.progress(0); status=st.empty()
+    status.text("🔍 Fetching REAL citations from CrossRef...")
+    cards,bank=get_real_references(topic)
+    if not cards:
+        status.text("⚠️ Filter too strict, using top results...")
+        cards,bank=get_real_references(topic,min_year=2018,count=60)
+    bar.progress(10)
+    client=genai.Client(api_key=api_key)
+    RULE=f"CRITICAL: ONLY cite papers from this REAL bank. Never invent authors/years/DOIs. Do NOT output a References/bibliography list at the end of your section — only in-text citations.\nREAL SOURCE BANK:\n{bank}\n\n"
+    P={
+     "1. ABSTRACT & INTRODUCTION":RULE+f"Senior professor. Topic: {topic}. Journal: {target_journal}. Write a Structured Abstract (Purpose, Design, Findings, Originality) + Introduction (~800 words, RQs, theory, contributions).",
+     "2. LITERATURE REVIEW":RULE+f"Senior professor. Topic: {topic}. Journal: {target_journal}. Write Literature Review (~1500 words) with subheadings 2.1, 2.2, 2.3.",
+     "3. METHODOLOGY":RULE+f"Senior professor. Topic: {topic}. Journal: {target_journal}. Research type: {rtype}. Write Methodology (~1000 words) with subheadings 3.1-3.4 (design, sampling, measures, CMB).",
+     "4. DATA ANALYSIS & RESULTS":RULE+f"Senior professor. Topic: {topic}. Journal: {target_journal}. Write Results (~1000 words) with subheadings 4.1-4.3. Include Markdown tables using | pipes, each preceded by a line like **Table 1** then an italic caption.",
+     "5. DISCUSSION & CONCLUSION":RULE+f"Senior professor. Topic: {topic}. Journal: {target_journal}. Write Discussion (~1000 words) with subheadings 5.1-5.5."
+    }
+    secs={}
+    for i,(h,pr) in enumerate(P.items()):
+        status.text(f"✍️ Writing {h}..."); secs[h]=gen(client,pr); bar.progress(10+(i+1)*16)
+    status.text("📄 Compiling Word document...")
+    doc=Document()
+    for sec in doc.sections:
+        sec.top_margin=sec.bottom_margin=Inches(1); sec.left_margin=sec.right_margin=Inches(1.25)
+    add_title(doc,f"Research Paper: {topic}")
+    add_meta(doc,f"Target Journal: {target_journal} | Target Length: {word_count} words")
+    for h,t in secs.items():
+        add_heading_styled(doc,h,1); write_section(doc,t)
+    build_references(doc,cards)
+    buf=io.BytesIO(); doc.save(buf); buf.seek(0)
+    bar.progress(100); status.text("✅ Done!")
+    st.download_button("⬇️ Download Word Document",buf,
+        file_name=f"{topic[:20].replace(' ','_')}_ResearchBot.docx",
+        mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
