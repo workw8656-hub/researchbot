@@ -271,8 +271,8 @@ if submitted:
         doc.save(buf)
         buf.seek(0)
         
-        progress_bar.progress(100)
-        status_text.text("✅ Paper Generated Successfully!")
+        bar.progress(100)
+        status.text("✅ Paper Generated Successfully!")
         
         st.download_button(
             label="⬇️ Download Word Document",
