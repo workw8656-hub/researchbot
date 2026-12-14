@@ -74,14 +74,33 @@ def add_markdown_table_to_doc(doc, table_lines):
                         for run in p.runs: run.bold = True
 
 def write_section_to_doc(doc, text):
-    lines = text.split('\n'); buf = []
+    lines = text.split('\n')
+    buf = []
     for line in lines:
+        # 1. Check for Table
         if line.strip().startswith('|') and line.strip().endswith('|'):
             buf.append(line)
         else:
-            if buf: add_markdown_table_to_doc(doc, buf); buf = []
-            if line.strip(): doc.add_paragraph(line)
-    if buf: add_markdown_table_to_doc(doc, buf)
+            # If we were building a table, finish it
+            if buf: 
+                add_markdown_table_to_doc(doc, buf)
+                buf = []
+            
+            # 2. Check for Headings (The Fix!)
+            if line.startswith('# '):
+                doc.add_heading(line.replace('# ', ''), level=1)
+            elif line.startswith('## '):
+                doc.add_heading(line.replace('## ', ''), level=2)
+            elif line.startswith('### '):
+                doc.add_heading(line.replace('### ', ''), level=3)
+            else:
+                # Normal text
+                if line.strip():
+                    doc.add_paragraph(line)
+    
+    # Catch any table at the very end
+    if buf: 
+        add_markdown_table_to_doc(doc, buf)
 
 def generate_section(client, prompt):
     for _ in range(3):
