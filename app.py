@@ -252,7 +252,7 @@ if submitted:
 
         # 3. Build the Document
         add_title(doc, f"Research Paper: {topic}")
-        add_meta(doc, f"Target Journal: {target_journal} | Target Length: {word_count} words")
+        add_meta(doc, f"Target Journal: {journal} | Target Length: {word_count} words")
 
         for heading, text in sections.items():
             add_heading_styled(doc, heading, level=1)
